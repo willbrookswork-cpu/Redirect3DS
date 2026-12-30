@@ -1,0 +1,49 @@
+name: Build IPA
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create Xcode project
+        run: |
+          brew install xcodegen
+          cat > project.yml <<'YML'
+          name: Redirect3DS
+          options:
+            bundleIdPrefix: com.redirect3ds
+          targets:
+            Redirect3DS:
+              type: application
+              platform: iOS
+              deploymentTarget: "17.0"
+              sources: [InputRedirectionApp.swift]
+              settings:
+                base:
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+              info:
+                path: Info.plist
+                properties:
+                  UILaunchScreen: {}
+                  NSLocalNetworkUsageDescription: Sends controller input to your 3DS
+                  GCSupportsControllerUserInteraction: true
+                  GCSupportedGameControllers:
+                    - ProfileName: ExtendedGamepad
+          YML
+          xcodegen generate
+      - name: Build without signing
+        run: |
+          xcodebuild -project Redirect3DS.xcodeproj -scheme Redirect3DS -configuration Release \
+            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Redirect3DS.app Payload/
+          zip -r Redirect3DS.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Redirect3DS
+          path: Redirect3DS.ipa
