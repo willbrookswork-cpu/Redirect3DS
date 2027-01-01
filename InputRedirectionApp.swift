@@ -24,9 +24,11 @@ struct Player: Identifiable, Codable {
 struct PadState {
     var out: Int = 0
     var lx: Float = 0, ly: Float = 0, rx: Float = 0, ry: Float = 0
+    var touch: UInt32?      // 3DS touch screen word, nil = not touched
 
     mutating func merge(_ o: PadState) {
         out |= o.out
+        if touch == nil { touch = o.touch }
         if lx == 0 && ly == 0 { lx = o.lx; ly = o.ly }
         if rx == 0 && ry == 0 { rx = o.rx; ry = o.ry }
     }
@@ -48,6 +50,7 @@ struct Shortcut: Identifiable, Codable {
     var mask: Int
     var colour: Int?      // optional so shortcuts saved earlier still load
     var turbo: Bool?
+    var hold: Bool?
 }
 
 let tileColours: [Color] = [.blue, .red, .green, .orange, .purple, .pink, .teal, .gray]
@@ -83,6 +86,12 @@ final class Hub: ObservableObject {
     private var shortcutMask: Int = 0
 
     @Published private(set) var turboShortcut: UUID?
+    @Published var held: Set<UUID> = []
+
+    func stopToggles() {
+        turboShortcut = nil
+        held = []
+    }
 
     private static func loadPlayers() -> [Player] {
         if let data: Data = UserDefaults.standard.data(forKey: "players") {
@@ -136,6 +145,10 @@ final class Hub: ObservableObject {
     }
 
     func run(_ shortcut: Shortcut) {
+        if shortcut.hold == true {       // tap to hold down, tap again to let go
+            if held.remove(shortcut.id) == nil { held.insert(shortcut.id) }
+            return
+        }
         if shortcut.turbo == true {      // tap to start, tap again to stop
             turboShortcut = turboShortcut == shortcut.id ? nil : shortcut.id
             return
@@ -177,6 +190,10 @@ final class Hub: ObservableObject {
             extra.out |= running.mask
         }
 
+        for item in shortcuts where item.hold == true && held.contains(item.id) {
+            extra.out |= item.mask
+        }
+
         var sending: [String] = []
         for c in consoles where c.on {
             var state = extra
@@ -185,7 +202,8 @@ final class Hub: ObservableObject {
             }
             send(encode(state), to: c.ip)
             let names: [String] = outputNames.indices.filter { state.out & (1 << $0) != 0 }.map { outputNames[$0] }
-            sending.append(c.ip + ": " + names.joined(separator: ", "))
+            let touched: String = state.touch.map { " touch " + String($0, radix: 16) } ?? ""
+            sending.append(c.ip + ": " + names.joined(separator: ", ") + touched)
         }
         report(sending)
     }
@@ -242,7 +260,6 @@ final class Hub: ObservableObject {
     }
 
     func releaseAll() {
-        turboShortcut = nil
         for c in consoles { release(c.ip) }
     }
 
@@ -281,11 +298,30 @@ final class Hub: ObservableObject {
             let target: Int = player.mapping[i]
             if target >= 0 && (firing || !player.turbo.contains(i)) { state.out |= 1 << target }
         }
+        state.touch = touch(p)
         state.lx = dead(p.leftThumbstick.xAxis.value)
         state.ly = dead(p.leftThumbstick.yAxis.value)
         state.rx = dead(p.rightThumbstick.xAxis.value)
         state.ry = dead(p.rightThumbstick.yAxis.value)
         return state
+    }
+
+    // Click the touchpad to touch the 3DS screen at the finger's position
+    private func touch(_ pad: GCExtendedGamepad) -> UInt32? {
+        var surface: GCControllerDirectionPad?
+        var click: GCControllerButtonInput?
+        if let ds4 = pad as? GCDualShockGamepad {
+            surface = ds4.touchpadPrimary
+            click = ds4.touchpadButton
+        } else if let ds5 = pad as? GCDualSenseGamepad {
+            surface = ds5.touchpadPrimary
+            click = ds5.touchpadButton
+        }
+        guard let surface, click?.isPressed == true else { return nil }
+        let half: Float = 2047.5
+        let x: UInt32 = clamp((surface.xAxis.value + 1) * half, 4095)
+        let y: UInt32 = clamp((1 - surface.yAxis.value) * half, 4095)
+        return (1 << 24) | (y << 12) | x
     }
 
     private func encode(_ state: PadState) -> Data {
@@ -312,7 +348,7 @@ final class Hub: ObservableObject {
             cstick = high | low
         }
         let extra: UInt32 = special | UInt32((state.out >> 14) & 3)   // Home, Power
-        let words: [UInt32] = [hid, 0x2000000 /* no touch */, circle, cstick, extra]
+        let words: [UInt32] = [hid, state.touch ?? 0x2000000, circle, cstick, extra]
         return words.map(\.littleEndian).withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
@@ -454,7 +490,7 @@ struct NewShortcutView: View {
     @State private var name: String
     @State private var mask: Int
     @State private var colour: Int
-    @State private var turbo: Bool
+    @State private var mode: Int      // 0 tap, 1 turbo, 2 hold
 
     init(hub: Hub, existing: Shortcut? = nil) {
         self.hub = hub
@@ -462,14 +498,19 @@ struct NewShortcutView: View {
         _name = State(initialValue: existing?.name ?? "")
         _mask = State(initialValue: existing?.mask ?? 0)
         _colour = State(initialValue: existing?.colour ?? 0)
-        _turbo = State(initialValue: existing?.turbo ?? false)
+        _mode = State(initialValue: existing?.hold == true ? 2 : (existing?.turbo == true ? 1 : 0))
     }
 
     var body: some View {
         NavigationStack {
             List {
                 TextField("Name (optional)", text: $name)
-                Toggle("Turbo (tap to start and stop)", isOn: $turbo)
+                Picker("Mode", selection: $mode) {
+                    Text("Tap").tag(0)
+                    Text("Turbo").tag(1)
+                    Text("Hold").tag(2)
+                }
+                .pickerStyle(.segmented)
                 HStack {
                     ForEach(tileColours.indices, id: \.self) { i in
                         Button { colour = i } label: {
@@ -504,9 +545,11 @@ struct NewShortcutView: View {
             hub.shortcuts[i].name = title
             hub.shortcuts[i].mask = mask
             hub.shortcuts[i].colour = colour
-            hub.shortcuts[i].turbo = turbo
+            hub.shortcuts[i].turbo = mode == 1
+            hub.shortcuts[i].hold = mode == 2
+            hub.held.remove(hub.shortcuts[i].id)
         } else {
-            hub.shortcuts.append(Shortcut(name: title, mask: mask, colour: colour, turbo: turbo))
+            hub.shortcuts.append(Shortcut(name: title, mask: mask, colour: colour, turbo: mode == 1, hold: mode == 2))
         }
         dismiss()
     }
@@ -521,6 +564,7 @@ struct ContentView: View {
     @State private var showTurbo = false
     @State private var showRemap = false
     @State private var selected = UUID()
+    @State private var width: CGFloat = 0
     @Environment(\.scenePhase) private var phase
     private let timer = Timer.publish(every: 0.02, on: .main, in: .common).autoconnect()
 
@@ -560,7 +604,8 @@ struct ContentView: View {
     }
 
     private var columns: [GridItem] {
-        let count: Int = UIDevice.current.userInterfaceIdiom == .pad ? 6 : 2
+        let fits: Int = max(2, min(6, Int(width / 130)))
+        let count: Int = UIDevice.current.userInterfaceIdiom == .pad ? fits : 2
         return Array(repeating: GridItem(.flexible(), spacing: 14), count: count)
     }
 
@@ -598,8 +643,8 @@ struct ContentView: View {
     private func tile(_ item: Shortcut) -> some View {
         let index: Int = item.colour ?? 0
         return VStack {
-            Button(item.turbo == true ? item.name + " ⚡" : item.name) { hub.run(item) }
-                .buttonStyle(TileStyle(colour: tileColours[index], lit: hub.activeShortcut == item.id || hub.turboShortcut == item.id))
+            Button(item.hold == true ? item.name + " 🔒" : (item.turbo == true ? item.name + " ⚡" : item.name)) { hub.run(item) }
+                .buttonStyle(TileStyle(colour: tileColours[index], lit: hub.activeShortcut == item.id || hub.turboShortcut == item.id || hub.held.contains(item.id)))
             HStack(spacing: 24) {
                 Button { editing = item } label: {
                     Image(systemName: "pencil").frame(width: 32, height: 32)
@@ -667,11 +712,13 @@ struct ContentView: View {
             .sheet(item: $editing) { NewShortcutView(hub: hub, existing: $0) }
         }
         .modifier(ClaimGamepad())
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .onReceive(timer) { _ in
             if phase != .background { hub.tick() }
         }
         .onChange(of: phase) { _, new in
             if new == .active { hub.reconnect() } else { hub.releaseAll() }
+            if new == .background { hub.stopToggles() }
             UIApplication.shared.isIdleTimerDisabled = new == .active
         }
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
