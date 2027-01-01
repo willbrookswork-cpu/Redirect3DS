@@ -28,6 +28,12 @@ jobs:
                 path: Info.plist
                 properties:
                   UILaunchScreen: {}
+                  UISupportedInterfaceOrientations: &all
+                    - UIInterfaceOrientationPortrait
+                    - UIInterfaceOrientationPortraitUpsideDown
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+                  UISupportedInterfaceOrientations~ipad: *all
                   NSLocalNetworkUsageDescription: Sends controller input to your 3DS
                   GCSupportsControllerUserInteraction: true
                   GCSupportedGameControllers:
